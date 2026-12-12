@@ -32,7 +32,14 @@ def register(server: RpcServer):
 
 def _read_crontab() -> str:
     result = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
-    return result.stdout if result.returncode == 0 else ""
+    if result.returncode == 0:
+        return result.stdout
+    # A user with no crontab yet is a normal empty result
+    if "no crontab for" in result.stderr:
+        return ""
+    # Any other failure must not look like an empty crontab: the next write
+    # would erase every entry the user has
+    raise Exception(f"Failed to read crontab: {result.stderr.strip()}")
 
 
 def _write_crontab(content: str) -> None:
@@ -139,6 +146,26 @@ def _build_crontab(devtools_jobs: list[dict], original_content: str) -> str:
     return content
 
 
+def _check_job_fields(
+    name: str | None = None, cronExpression: str | None = None, command: str | None = None
+) -> None:
+    """Reject values that would damage the crontab when written.
+
+    A line break in any field adds extra crontab lines (and makes the parser
+    drop the line after the marker). The expression is checked here too, so a
+    caller that skips validate_expression cannot write an invalid schedule.
+    """
+    for label, value in (("Name", name), ("Schedule", cronExpression), ("Command", command)):
+        if value is not None and ("\n" in value or "\r" in value):
+            raise Exception(f"{label} must be a single line")
+    if command is not None and not command.strip():
+        raise Exception("Command must not be empty")
+    if cronExpression is not None:
+        check = validate_expression(cronExpression)
+        if not check["valid"]:
+            raise Exception(f"Invalid schedule: {check['error']}")
+
+
 # ─── RPC handlers ─────────────────────────────────────────────────────────────
 
 
@@ -147,6 +174,7 @@ def get_jobs() -> dict:
 
 
 def add_job(name: str, cronExpression: str, command: str) -> dict:
+    _check_job_fields(name, cronExpression, command)
     content = _read_crontab()
     devtools_jobs = [j for j in _parse_crontab(content) if j["source"] == "devtools"]
     new_job = {
@@ -165,6 +193,7 @@ def add_job(name: str, cronExpression: str, command: str) -> dict:
 def update_job(
     id: str, name: str | None = None, cronExpression: str | None = None, command: str | None = None
 ) -> dict:
+    _check_job_fields(name, cronExpression, command)
     content = _read_crontab()
     devtools_jobs = [j for j in _parse_crontab(content) if j["source"] == "devtools"]
     target = next((j for j in devtools_jobs if j["id"] == id), None)
