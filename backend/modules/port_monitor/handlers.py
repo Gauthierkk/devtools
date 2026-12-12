@@ -135,7 +135,11 @@ def get_ports() -> dict:
 
 
 def kill_process(pid: int) -> dict:
-    """Kill a process by PID. Sends SIGTERM first, SIGKILL if needed."""
+    """Kill a process by PID with SIGTERM."""
+    # os.kill(0) signals this app's own process group and os.kill(-1) signals
+    # every process of the user. A port with an unknown owner is listed as PID 0.
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1 or pid == os.getpid():
+        raise Exception(f"Refusing to kill PID {pid}")
     try:
         os.kill(pid, signal.SIGTERM)
         return {"ok": True}
