@@ -84,15 +84,23 @@ async fn rpc_call(
                 .insert(id, tx);
 
             // Write request to sidecar stdin
-            {
-                let mut child_guard = state.child.lock().map_err(|e| e.to_string())?;
-                let child = child_guard
-                    .as_mut()
-                    .ok_or("Python sidecar not running")?;
-                let msg = serde_json::to_string(&request).map_err(|e| e.to_string())?;
-                child
-                    .write(format!("{}\n", msg).as_bytes())
-                    .map_err(|e| format!("Failed to write to sidecar: {}", e))?;
+            let msg = serde_json::to_string(&request).map_err(|e| e.to_string());
+            let written: Result<(), String> = match (msg, state.child.lock()) {
+                (Ok(msg), Ok(mut child_guard)) => match child_guard.as_mut() {
+                    Some(child) => child
+                        .write(format!("{}\n", msg).as_bytes())
+                        .map_err(|e| format!("Failed to write to sidecar: {}", e)),
+                    None => Err("Python sidecar not running".to_string()),
+                },
+                (Err(e), _) => Err(e),
+                (_, Err(e)) => Err(e.to_string()),
+            };
+            if let Err(e) = written {
+                // No response will come: do not keep the waiting entry
+                if let Ok(mut pending) = state.pending.lock() {
+                    pending.remove(&id);
+                }
+                return Err(e);
             }
 
             // Await the response from the background reader
@@ -182,6 +190,17 @@ pub fn run() {
                                     _ => {}
                                 }
                             }
+
+                            // The sidecar is gone. Forget it and drop every
+                            // waiting sender, so open and later calls fail
+                            // with an error instead of waiting forever.
+                            let state = app_handle.state::<SidecarState>();
+                            if let Ok(mut child) = state.child.lock() {
+                                *child = None;
+                            }
+                            if let Ok(mut pending) = state.pending.lock() {
+                                pending.clear();
+                            };
                         });
                     }
                     Err(e) => {
